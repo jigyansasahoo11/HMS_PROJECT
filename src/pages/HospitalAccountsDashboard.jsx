@@ -93,12 +93,20 @@ function daysSince(dateStr) {
 }
 
 export default function HospitalAccountsDashboard({
+  view,
   patientMasters = [],
   doctorMasters = [],
   supplierMasters = [],
   financialYears = [],
 }) {
   const [activeTab, setActiveTab] = useState('overview')
+
+  useEffect(() => {
+    if (view) {
+      setActiveTab(view)
+    }
+  }, [view])
+
   const [feeCollections, setFeeCollections] = useState(() => loadData(STORAGE_KEYS.fees))
   const [expenses, setExpenses] = useState(() => loadData(STORAGE_KEYS.expenses))
   const [purchases, setPurchases] = useState(() => loadData(STORAGE_KEYS.purchases))
@@ -136,9 +144,23 @@ export default function HospitalAccountsDashboard({
     warranty: '',
   })
 
+  // Edit mode trackers — when set, the matching form submits as an update instead of a new record.
+  const [editingFeeId, setEditingFeeId] = useState(null)
+  const [editingExpenseId, setEditingExpenseId] = useState(null)
+  const [editingPurchaseId, setEditingPurchaseId] = useState(null)
+
+  // Undo support — holds the last deleted record so a mistaken delete can be reversed.
+  const [lastDeleted, setLastDeleted] = useState(null) // { type: 'fee' | 'expense' | 'purchase', item }
+
   useEffect(() => saveData(STORAGE_KEYS.fees, feeCollections), [feeCollections])
   useEffect(() => saveData(STORAGE_KEYS.expenses, expenses), [expenses])
   useEffect(() => saveData(STORAGE_KEYS.purchases, purchases), [purchases])
+
+  useEffect(() => {
+    if (!lastDeleted) return undefined
+    const timer = setTimeout(() => setLastDeleted(null), 8000)
+    return () => clearTimeout(timer)
+  }, [lastDeleted])
 
   useEffect(() => {
     if (!isSupabaseEnabled) return
@@ -190,6 +212,9 @@ export default function HospitalAccountsDashboard({
             gstAmount: calcGstAmount(base, gstPercent),
             netAmount: calcNetAmount(base, gstPercent),
             amountPaid: 0,
+            totalDue: calcNetAmount(base, gstPercent),
+            balanceDue: calcNetAmount(base, gstPercent),
+            overpaidAmount: 0,
             paymentMode: 'Pending',
             status: 'Pending',
             autoCaptured: true,
@@ -314,18 +339,27 @@ export default function HospitalAccountsDashboard({
 
     const newPaymentAmount = Number(feeForm.amountPaid) || 0
     const previousPaid = Number(existing?.amountPaid) || 0
-    const cumulativePaid = previousPaid + newPaymentAmount
+    // In edit mode the entered amount replaces the record instead of adding on top of it,
+    // so a mistaken entry can be corrected instead of compounding the error.
+    const cumulativePaid = editingFeeId ? newPaymentAmount : previousPaid + newPaymentAmount
 
-    const totalDue = Number(patient.patient_fee) || 0
+    // Base fee is fixed (the patient's consultation fee) — GST is always calculated on this
+    // fixed base, not on however much has actually been paid, so Net stays constant as
+    // installments come in and always represents "fee + GST" (the true amount owed).
+    const baseAmount = Number(patient.patient_fee) || 0
     const gstPercent = Number(feeForm.gstPercent) || DEFAULT_GST
-    const gstAmount = calcGstAmount(cumulativePaid, gstPercent)
-    const netAmount = calcNetAmount(cumulativePaid, gstPercent)
+    const gstAmount = calcGstAmount(baseAmount, gstPercent)
+    const netAmount = calcNetAmount(baseAmount, gstPercent) // = baseAmount + gstAmount, total amount owed
+
     let status = 'Pending'
     if (cumulativePaid > 0 && feeForm.paymentMode !== 'Pending') {
-      status = totalDue > 0 && cumulativePaid < totalDue ? 'Partial' : 'Paid'
+      // Only "Paid" once the payments received cover the full Net (fee + GST); anything
+      // less — however close — stays "Partial" until the net amount is fully paid.
+      status = netAmount > 0 && cumulativePaid < netAmount ? 'Partial' : 'Paid'
     }
 
-    const balanceDue = Math.max(totalDue - cumulativePaid, 0)
+    const balanceDue = Math.max(netAmount - cumulativePaid, 0)
+    const overpaidAmount = Math.max(cumulativePaid - netAmount, 0)
 
     const updated = {
       id: existing?.id ?? `fee-${patient.id}-${Date.now()}`,
@@ -333,13 +367,14 @@ export default function HospitalAccountsDashboard({
       patientName: patient.name,
       doctorName: patient.doctorName || getDoctorName(doctorMasters, patient.doctorId),
       date: feeForm.date,
-      baseAmount: cumulativePaid,
+      baseAmount,
       gstPercent,
       gstAmount,
       netAmount,
       amountPaid: cumulativePaid,
-      totalDue,
+      totalDue: netAmount,
       balanceDue,
+      overpaidAmount,
       paymentMode: feeForm.paymentMode,
       status,
       autoCaptured: existing?.autoCaptured ?? true,
@@ -386,6 +421,47 @@ export default function HospitalAccountsDashboard({
     })
 
     setFeeForm((prev) => ({ ...prev, amountPaid: '', paymentMode: 'Cash' }))
+    setEditingFeeId(null)
+  }
+
+  const startEditFee = (item) => {
+    setEditingFeeId(item.id)
+    setFeeForm({
+      patientId: item.patientId,
+      amountPaid: item.amountPaid ?? '',
+      paymentMode: item.paymentMode || 'Cash',
+      gstPercent: item.gstPercent ?? DEFAULT_GST,
+      date: item.date || new Date().toISOString().slice(0, 10),
+    })
+  }
+
+  const cancelEditFee = () => {
+    setEditingFeeId(null)
+    setFeeForm({
+      patientId: '',
+      amountPaid: '',
+      paymentMode: 'Cash',
+      gstPercent: DEFAULT_GST,
+      date: new Date().toISOString().slice(0, 10),
+    })
+  }
+
+  const deleteFee = async (id) => {
+    const item = feeCollections.find((f) => f.id === id)
+    if (!item) return
+    const confirmed = window.confirm('Delete this patient fee record? You can undo this right after.')
+    if (!confirmed) return
+
+    if (isSupabaseEnabled && !String(id).startsWith('fee-')) {
+      const { error } = await supabase.from('patient_fees').delete().eq('id', id)
+      if (error) {
+        console.error('Supabase delete fee error:', error)
+      }
+    }
+
+    setFeeCollections((prev) => prev.filter((f) => f.id !== id))
+    setLastDeleted({ type: 'fee', item })
+    if (editingFeeId === id) cancelEditFee()
   }
 
   const addExpense = (event) => {
@@ -395,17 +471,28 @@ export default function HospitalAccountsDashboard({
     const gstAmount = calcGstAmount(amount, gstPercent)
     const total = calcNetAmount(amount, gstPercent)
 
-    setExpenses((prev) => [
-      ...prev,
-      {
-        id: Date.now(),
-        ...expenseForm,
-        amount,
-        gstPercent,
-        gstAmount,
-        total,
-      },
-    ])
+    if (editingExpenseId) {
+      setExpenses((prev) =>
+        prev.map((item) =>
+          item.id === editingExpenseId
+            ? { ...item, ...expenseForm, amount, gstPercent, gstAmount, total }
+            : item,
+        ),
+      )
+      setEditingExpenseId(null)
+    } else {
+      setExpenses((prev) => [
+        ...prev,
+        {
+          id: Date.now(),
+          ...expenseForm,
+          amount,
+          gstPercent,
+          gstAmount,
+          total,
+        },
+      ])
+    }
     setExpenseForm({
       date: new Date().toISOString().slice(0, 10),
       expenseType: 'Electricity',
@@ -417,6 +504,43 @@ export default function HospitalAccountsDashboard({
     })
   }
 
+  const startEditExpense = (item) => {
+    setEditingExpenseId(item.id)
+    setExpenseForm({
+      date: item.date || new Date().toISOString().slice(0, 10),
+      expenseType: item.expenseType || 'Electricity',
+      vendor: item.vendor || '',
+      gstin: item.gstin || '',
+      amount: item.amount ?? '',
+      gstPercent: item.gstPercent ?? DEFAULT_GST,
+      billFileName: item.billFileName || '',
+    })
+  }
+
+  const cancelEditExpense = () => {
+    setEditingExpenseId(null)
+    setExpenseForm({
+      date: new Date().toISOString().slice(0, 10),
+      expenseType: 'Electricity',
+      vendor: '',
+      gstin: '',
+      amount: '',
+      gstPercent: DEFAULT_GST,
+      billFileName: '',
+    })
+  }
+
+  const deleteExpense = (id) => {
+    const item = expenses.find((e) => e.id === id)
+    if (!item) return
+    const confirmed = window.confirm('Delete this expense record? You can undo this right after.')
+    if (!confirmed) return
+
+    setExpenses((prev) => prev.filter((e) => e.id !== id))
+    setLastDeleted({ type: 'expense', item })
+    if (editingExpenseId === id) cancelEditExpense()
+  }
+
   const addPurchase = (event) => {
     event.preventDefault()
     const amount = Number(purchaseForm.amount) || 0
@@ -424,17 +548,28 @@ export default function HospitalAccountsDashboard({
     const gstAmount = calcGstAmount(amount, gstPercent)
     const total = calcNetAmount(amount, gstPercent)
 
-    setPurchases((prev) => [
-      ...prev,
-      {
-        id: Date.now(),
-        ...purchaseForm,
-        amount,
-        gstPercent,
-        gstAmount,
-        total,
-      },
-    ])
+    if (editingPurchaseId) {
+      setPurchases((prev) =>
+        prev.map((item) =>
+          item.id === editingPurchaseId
+            ? { ...item, ...purchaseForm, amount, gstPercent, gstAmount, total }
+            : item,
+        ),
+      )
+      setEditingPurchaseId(null)
+    } else {
+      setPurchases((prev) => [
+        ...prev,
+        {
+          id: Date.now(),
+          ...purchaseForm,
+          amount,
+          gstPercent,
+          gstAmount,
+          total,
+        },
+      ])
+    }
     setPurchaseForm({
       itemName: '',
       date: new Date().toISOString().slice(0, 10),
@@ -443,6 +578,79 @@ export default function HospitalAccountsDashboard({
       gstPercent: DEFAULT_GST,
       warranty: '',
     })
+  }
+
+  const startEditPurchase = (item) => {
+    setEditingPurchaseId(item.id)
+    setPurchaseForm({
+      itemName: item.itemName || '',
+      date: item.date || new Date().toISOString().slice(0, 10),
+      supplier: item.supplier || supplierMasters[0]?.name || '',
+      amount: item.amount ?? '',
+      gstPercent: item.gstPercent ?? DEFAULT_GST,
+      warranty: item.warranty || '',
+    })
+  }
+
+  const cancelEditPurchase = () => {
+    setEditingPurchaseId(null)
+    setPurchaseForm({
+      itemName: '',
+      date: new Date().toISOString().slice(0, 10),
+      supplier: supplierMasters[0]?.name ?? '',
+      amount: '',
+      gstPercent: DEFAULT_GST,
+      warranty: '',
+    })
+  }
+
+  const deletePurchase = (id) => {
+    const item = purchases.find((p) => p.id === id)
+    if (!item) return
+    const confirmed = window.confirm('Delete this purchase record? You can undo this right after.')
+    if (!confirmed) return
+
+    setPurchases((prev) => prev.filter((p) => p.id !== id))
+    setLastDeleted({ type: 'purchase', item })
+    if (editingPurchaseId === id) cancelEditPurchase()
+  }
+
+  const undoDelete = async () => {
+    if (!lastDeleted) return
+    const { type, item } = lastDeleted
+
+    if (type === 'expense') {
+      setExpenses((prev) => [...prev, item])
+    } else if (type === 'purchase') {
+      setPurchases((prev) => [...prev, item])
+    } else if (type === 'fee') {
+      setFeeCollections((prev) => [...prev, item])
+      if (isSupabaseEnabled && !String(item.id).startsWith('fee-')) {
+        const dbPayload = {
+          patient_id: item.patientId,
+          patient_name: item.patientName,
+          doctor_name: item.doctorName,
+          date: item.date,
+          base_amount: item.baseAmount,
+          gst_percent: item.gstPercent,
+          gst_amount: item.gstAmount,
+          net_amount: item.netAmount,
+          amount_paid: item.amountPaid,
+          total_due: item.totalDue,
+          balance_due: item.balanceDue,
+          payment_mode: item.paymentMode,
+          status: item.status,
+          auto_captured: item.autoCaptured,
+        }
+        const { data, error } = await supabase.from('patient_fees').insert([dbPayload]).select()
+        if (!error && data?.[0]) {
+          const restoredId = data[0].id
+          setFeeCollections((prev) => prev.map((f) => (f === item ? { ...item, id: restoredId } : f)))
+        }
+      }
+    }
+
+    setLastDeleted(null)
   }
 
   const exportGstReport = () => {
@@ -478,22 +686,49 @@ export default function HospitalAccountsDashboard({
 
   const printReport = () => window.print()
 
-  const tabs = [
-    { key: 'overview', label: 'Overview' },
-    { key: 'fees', label: 'Patient Fees' },
-    { key: 'expenses', label: 'Expenses' },
-    { key: 'purchases', label: 'Purchases' },
-    { key: 'gst', label: 'GST Report' },
-    { key: 'alerts', label: 'Alerts' },
-  ]
+  const { title, description } = useMemo(() => {
+    switch (activeTab) {
+      case 'fees':
+        return {
+          title: 'Patient Fees Management',
+          description: 'Record and track patient fee collections.'
+        }
+      case 'expenses':
+        return {
+          title: 'Hospital Expenses',
+          description: 'Track and record hospital operational expenses.'
+        }
+      case 'purchases':
+        return {
+          title: 'Supplier Purchases',
+          description: 'Manage supplier purchases and capital investments.'
+        }
+      case 'gst':
+        return {
+          title: 'GST Report & Reconciliation',
+          description: 'View output/input tax summaries and net GST liability.'
+        }
+      case 'alerts':
+        return {
+          title: 'System Alerts & Warnings',
+          description: 'Critical budget warnings, due balances, and system notifications.'
+        }
+      case 'overview':
+      default:
+        return {
+          title: 'Hospital Accounts Dashboard',
+          description: 'One place for fees, expenses, purchases, GST and profit — synced from Patient Master.'
+        }
+    }
+  }, [activeTab])
 
   return (
     <section className="space-y-6 rounded-2xl border border-slate-700/80 bg-slate-800/80 p-6 shadow-xl">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h3 className="text-2xl font-semibold text-white">Hospital Accounts Dashboard</h3>
+          <h3 className="text-2xl font-semibold text-white">{title}</h3>
           <p className="mt-1 text-sm text-slate-300">
-            One place for fees, expenses, purchases, GST and profit — synced from Patient Master.
+            {description}
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -546,64 +781,77 @@ export default function HospitalAccountsDashboard({
         <input type="date" value={filterDateTo} onChange={(e) => setFilterDateTo(e.target.value)} className="rounded-lg border border-slate-600 bg-slate-900 px-3 py-2 text-sm text-white" />
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="rounded-xl border border-blue-400/25 bg-slate-900/70 p-4">
-          <p className="text-sm text-blue-300">Total Patients</p>
-          <p className="mt-1 text-2xl font-bold text-white">{patientMasters.length}</p>
-        </div>
-        <div className="rounded-xl border border-emerald-400/25 bg-slate-900/70 p-4">
-          <p className="text-sm text-emerald-300">Total Doctors / Staff</p>
-          <p className="mt-1 text-2xl font-bold text-white">{doctorMasters.length}</p>
-        </div>
-        <div className="rounded-xl border border-purple-400/25 bg-slate-900/70 p-4">
-          <p className="text-sm text-purple-300">Total Revenue (Net)</p>
-          <p className="mt-1 text-2xl font-bold text-white">{formatCurrency(totalRevenue)}</p>
-          <p className="mt-1 text-xs text-slate-400">Fees {formatCurrency(totalBaseFees)} + GST {formatCurrency(outputGst)}</p>
-        </div>
-        <div className="rounded-xl border border-orange-400/25 bg-slate-900/70 p-4">
-          <p className="text-sm text-orange-300">Net GST Payable</p>
-          <p className="mt-1 text-2xl font-bold text-white">{formatCurrency(netGstPayable)}</p>
-        </div>
-      </div>
+      {activeTab === 'overview' && (
+        <>
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <div className="rounded-xl border border-blue-400/25 bg-slate-900/70 p-4">
+              <p className="text-sm text-blue-300">Total Patients</p>
+              <p className="mt-1 text-2xl font-bold text-white">{patientMasters.length}</p>
+            </div>
+            <div className="rounded-xl border border-emerald-400/25 bg-slate-900/70 p-4">
+              <p className="text-sm text-emerald-300">Total Doctors / Staff</p>
+              <p className="mt-1 text-2xl font-bold text-white">{doctorMasters.length}</p>
+            </div>
+            <div className="rounded-xl border border-purple-400/25 bg-slate-900/70 p-4">
+              <p className="text-sm text-purple-300">Total Revenue (Net)</p>
+              <p className="mt-1 text-2xl font-bold text-white">{formatCurrency(totalRevenue)}</p>
+              <p className="mt-1 text-xs text-slate-400">Fees {formatCurrency(totalBaseFees)} + GST {formatCurrency(outputGst)}</p>
+            </div>
+            <div className="rounded-xl border border-orange-400/25 bg-slate-900/70 p-4">
+              <p className="text-sm text-orange-300">Net GST Payable</p>
+              <p className="mt-1 text-2xl font-bold text-white">{formatCurrency(netGstPayable)}</p>
+            </div>
+          </div>
 
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="rounded-xl border border-slate-600 bg-slate-900/70 p-4">
-          <p className="text-sm text-slate-400">Total Expense</p>
-          <p className="mt-1 text-xl font-bold text-white">{formatCurrency(totalExpense)}</p>
-        </div>
-        <div className="rounded-xl border border-slate-600 bg-slate-900/70 p-4">
-          <p className="text-sm text-slate-400">Total Investment</p>
-          <p className="mt-1 text-xl font-bold text-white">{formatCurrency(totalInvestment)}</p>
-        </div>
-        <div className="rounded-xl border border-slate-600 bg-slate-900/70 p-4">
-          <p className="text-sm text-slate-400">Net Profit / Loss</p>
-          <p className={`mt-1 text-xl font-bold ${netProfitLoss >= 0 ? 'text-emerald-300' : 'text-red-300'}`}>
-            {formatCurrency(netProfitLoss)}
-          </p>
-        </div>
-        <div className="rounded-xl border border-slate-600 bg-slate-900/70 p-4">
-          <p className="text-sm text-slate-400">Payment Breakup</p>
-          <p className="mt-1 text-xs text-slate-300">Cash {formatCurrency(paymentBreakup.Cash)}</p>
-          <p className="text-xs text-slate-300">UPI {formatCurrency(paymentBreakup.UPI)}</p>
-          <p className="text-xs text-slate-300">Card {formatCurrency(paymentBreakup.Card)}</p>
-          <p className="text-xs text-amber-300">Pending {formatCurrency(paymentBreakup.Pending)}</p>
-        </div>
-      </div>
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <div className="rounded-xl border border-slate-600 bg-slate-900/70 p-4">
+              <p className="text-sm text-slate-400">Total Expense</p>
+              <p className="mt-1 text-xl font-bold text-white">{formatCurrency(totalExpense)}</p>
+            </div>
+            <div className="rounded-xl border border-slate-600 bg-slate-900/70 p-4">
+              <p className="text-sm text-slate-400">Total Investment</p>
+              <p className="mt-1 text-xl font-bold text-white">{formatCurrency(totalInvestment)}</p>
+            </div>
+            <div className="rounded-xl border border-slate-600 bg-slate-900/70 p-4">
+              <p className="text-sm text-slate-400">Net Profit / Loss</p>
+              <p className={`mt-1 text-xl font-bold ${netProfitLoss >= 0 ? 'text-emerald-300' : 'text-red-300'}`}>
+                {formatCurrency(netProfitLoss)}
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-600 bg-slate-900/70 p-4">
+              <p className="text-sm text-slate-400">Payment Breakup</p>
+              <p className="mt-1 text-xs text-slate-300">Cash {formatCurrency(paymentBreakup.Cash)}</p>
+              <p className="text-xs text-slate-300">UPI {formatCurrency(paymentBreakup.UPI)}</p>
+              <p className="text-xs text-slate-300">Card {formatCurrency(paymentBreakup.Card)}</p>
+              <p className="text-xs text-amber-300">Pending {formatCurrency(paymentBreakup.Pending)}</p>
+            </div>
+          </div>
+        </>
+      )}
 
-      <div className="flex flex-wrap gap-2 border-b border-slate-700 pb-2">
-        {tabs.map((tab) => (
-          <button
-            key={tab.key}
-            type="button"
-            onClick={() => setActiveTab(tab.key)}
-            className={`rounded-lg px-4 py-2 text-sm font-medium transition-colors ${
-              activeTab === tab.key ? 'bg-blue-600 text-white' : 'text-slate-300 hover:bg-slate-700'
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </div>
+      {lastDeleted && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+          <span>
+            {lastDeleted.type === 'fee' ? 'Patient fee' : lastDeleted.type === 'expense' ? 'Expense' : 'Purchase'} record deleted.
+          </span>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={undoDelete}
+              className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-900 hover:bg-amber-400"
+            >
+              Undo
+            </button>
+            <button
+              type="button"
+              onClick={() => setLastDeleted(null)}
+              className="rounded-lg border border-amber-500/40 px-3 py-1.5 text-xs text-amber-200 hover:bg-amber-500/20"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {activeTab === 'overview' && (
         <div className="grid gap-6 lg:grid-cols-2">
@@ -680,10 +928,19 @@ export default function HospitalAccountsDashboard({
               <label className="text-sm text-slate-300">GST %</label>
               <input type="number" min="0" value={feeForm.gstPercent} onChange={(e) => setFeeForm((prev) => ({ ...prev, gstPercent: e.target.value }))} className="w-full rounded-lg border border-slate-600 bg-slate-900 px-3 py-2 text-white" />
             </div>
-            <div className="flex items-end sm:col-span-2 lg:col-span-3">
+            <div className="flex items-end gap-2 sm:col-span-2 lg:col-span-3">
               <button type="submit" className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700">
-                Record Payment
+                {editingFeeId ? 'Update Fee Record' : 'Record Payment'}
               </button>
+              {editingFeeId && (
+                <button
+                  type="button"
+                  onClick={cancelEditFee}
+                  className="rounded-lg border border-slate-600 px-4 py-2 text-sm text-slate-200 hover:bg-slate-700"
+                >
+                  Cancel Edit
+                </button>
+              )}
             </div>
           </form>
 
@@ -697,9 +954,11 @@ export default function HospitalAccountsDashboard({
                   <th className="px-4 py-3">Base</th>
                   <th className="px-4 py-3">GST</th>
                   <th className="px-4 py-3">Net</th>
+                  <th className="px-4 py-3">Amount Paid</th>
                   <th className="px-4 py-3">Mode</th>
                   <th className="px-4 py-3">Balance Due</th>
                   <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3">Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -711,9 +970,12 @@ export default function HospitalAccountsDashboard({
                     <td className="px-4 py-3 text-slate-300">{formatCurrency(item.baseAmount)}</td>
                     <td className="px-4 py-3 text-slate-300">{formatCurrency(item.gstAmount)} ({item.gstPercent}%)</td>
                     <td className="px-4 py-3 text-slate-100">{formatCurrency(item.netAmount)}</td>
+                    <td className="px-4 py-3 text-slate-300">{formatCurrency(item.amountPaid)}</td>
                     <td className="px-4 py-3 text-slate-300">{item.paymentMode}</td>
                     <td className="px-4 py-3">
-                      {item.balanceDue > 0 ? (
+                      {item.amountPaid > item.netAmount ? (
+                        <span className="text-emerald-300">Overpaid by {formatCurrency(item.amountPaid - item.netAmount)}</span>
+                      ) : item.balanceDue > 0 ? (
                         <span className="text-orange-300">{formatCurrency(item.balanceDue)}</span>
                       ) : (
                         <span className="text-slate-500">₹0</span>
@@ -723,6 +985,24 @@ export default function HospitalAccountsDashboard({
                       <span className={`rounded-full px-2 py-1 text-xs ${item.status === 'Paid' ? 'bg-emerald-500/20 text-emerald-300' : item.status === 'Partial' ? 'bg-orange-500/20 text-orange-300' : 'bg-amber-500/20 text-amber-300'}`}>
                         {item.status}
                       </span>
+                    </td>
+                    <td className="px-4 py-3">
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => startEditFee(item)}
+                          className="rounded-lg bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-700"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteFee(item.id)}
+                          className="rounded-lg bg-red-600 px-3 py-1 text-xs font-semibold text-white hover:bg-red-700"
+                        >
+                          Delete
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -765,8 +1045,19 @@ export default function HospitalAccountsDashboard({
               <label className="text-sm text-slate-300">Bill Upload (file name)</label>
               <input type="file" onChange={(e) => setExpenseForm((prev) => ({ ...prev, billFileName: e.target.files?.[0]?.name ?? '' }))} className="w-full text-sm text-slate-300" />
             </div>
-            <div className="flex items-end">
-              <button type="submit" className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700">Add Expense</button>
+            <div className="flex items-end gap-2">
+              <button type="submit" className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700">
+                {editingExpenseId ? 'Update Expense' : 'Add Expense'}
+              </button>
+              {editingExpenseId && (
+                <button
+                  type="button"
+                  onClick={cancelEditExpense}
+                  className="rounded-lg border border-slate-600 px-4 py-2 text-sm text-slate-200 hover:bg-slate-700"
+                >
+                  Cancel Edit
+                </button>
+              )}
             </div>
           </form>
 
@@ -780,6 +1071,7 @@ export default function HospitalAccountsDashboard({
                   <th className="px-4 py-3">Amount</th>
                   <th className="px-4 py-3">Input GST</th>
                   <th className="px-4 py-3">Total</th>
+                  <th className="px-4 py-3">Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -791,6 +1083,24 @@ export default function HospitalAccountsDashboard({
                     <td className="px-4 py-3 text-slate-300">{formatCurrency(item.amount)}</td>
                     <td className="px-4 py-3 text-slate-300">{formatCurrency(item.gstAmount)}</td>
                     <td className="px-4 py-3 text-slate-100">{formatCurrency(item.total)}</td>
+                    <td className="px-4 py-3">
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => startEditExpense(item)}
+                          className="rounded-lg bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-700"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteExpense(item.id)}
+                          className="rounded-lg bg-red-600 px-3 py-1 text-xs font-semibold text-white hover:bg-red-700"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -829,8 +1139,19 @@ export default function HospitalAccountsDashboard({
               <label className="text-sm text-slate-300">Warranty</label>
               <input value={purchaseForm.warranty} onChange={(e) => setPurchaseForm((prev) => ({ ...prev, warranty: e.target.value }))} className="w-full rounded-lg border border-slate-600 bg-slate-900 px-3 py-2 text-white" placeholder="2 Years" />
             </div>
-            <div className="flex items-end">
-              <button type="submit" className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700">Add Purchase</button>
+            <div className="flex items-end gap-2">
+              <button type="submit" className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700">
+                {editingPurchaseId ? 'Update Purchase' : 'Add Purchase'}
+              </button>
+              {editingPurchaseId && (
+                <button
+                  type="button"
+                  onClick={cancelEditPurchase}
+                  className="rounded-lg border border-slate-600 px-4 py-2 text-sm text-slate-200 hover:bg-slate-700"
+                >
+                  Cancel Edit
+                </button>
+              )}
             </div>
           </form>
 
@@ -845,6 +1166,7 @@ export default function HospitalAccountsDashboard({
                   <th className="px-4 py-3">GST</th>
                   <th className="px-4 py-3">Total</th>
                   <th className="px-4 py-3">Warranty</th>
+                  <th className="px-4 py-3">Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -857,6 +1179,24 @@ export default function HospitalAccountsDashboard({
                     <td className="px-4 py-3 text-slate-300">{formatCurrency(item.gstAmount)}</td>
                     <td className="px-4 py-3 text-slate-100">{formatCurrency(item.total)}</td>
                     <td className="px-4 py-3 text-slate-300">{item.warranty || '-'}</td>
+                    <td className="px-4 py-3">
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => startEditPurchase(item)}
+                          className="rounded-lg bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-700"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deletePurchase(item.id)}
+                          className="rounded-lg bg-red-600 px-3 py-1 text-xs font-semibold text-white hover:bg-red-700"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </td>
                   </tr>
                 ))}
               </tbody>

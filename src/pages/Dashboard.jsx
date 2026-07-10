@@ -90,6 +90,7 @@ const STORAGE_KEYS = {
   organisations: 'hms_organisations',
   businessUnits: 'hms_business_units',
   branchUnits: 'hms_branch_units',
+  accessPermissions: 'hms_access_permissions',
 }
 
 const INITIAL_ORGANISATIONS = [
@@ -112,6 +113,89 @@ const INITIAL_DOCTOR_MASTERS = []
 const INITIAL_SUPPLIER_MASTERS = []
 const INITIAL_FINANCIAL_YEARS = []
 
+// ---- CSV import/export helpers (used by Patient / Doctor / Supplier Master upload & template) ----
+
+// Splits a single CSV line into values, supporting double-quoted fields so that
+// values containing commas (e.g. "Mumbai, India") are handled correctly.
+function parseCsvLine(line) {
+  const values = []
+  let current = ''
+  let insideQuotes = false
+
+  for (let i = 0; i < line.length; i += 1) {
+    const char = line[i]
+    if (char === '"') {
+      if (insideQuotes && line[i + 1] === '"') {
+        current += '"'
+        i += 1
+      } else {
+        insideQuotes = !insideQuotes
+      }
+    } else if (char === ',' && !insideQuotes) {
+      values.push(current)
+      current = ''
+    } else {
+      current += char
+    }
+  }
+  values.push(current)
+  return values.map((value) => value.trim())
+}
+
+// Reads a CSV file (from a <input type="file"> change event) and converts each
+// data row into an object keyed by the given `headers`, e.g. { name: 'Riya', code: 'PT-001', ... }.
+// Column matching is case-insensitive and order-independent, so the uploaded file's
+// column order doesn't have to exactly match the downloaded template.
+function parseCsvFile(file, headers) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error('Unable to read the selected file.'))
+    reader.onload = () => {
+      try {
+        const text = String(reader.result || '')
+        const lines = text.split(/\r\n|\n|\r/).filter((line) => line.trim().length > 0)
+        if (!lines.length) {
+          resolve([])
+          return
+        }
+
+        const fileHeaders = parseCsvLine(lines[0]).map((h) => h.toLowerCase())
+        const dataLines = lines.slice(1)
+
+        const rows = dataLines.map((line) => {
+          const values = parseCsvLine(line)
+          const row = {}
+          headers.forEach((headerKey) => {
+            const colIndex = fileHeaders.indexOf(headerKey.toLowerCase())
+            row[headerKey] = colIndex !== -1 ? (values[colIndex] ?? '').trim() : ''
+          })
+          return row
+        })
+
+        resolve(rows)
+      } catch {
+        reject(new Error('Unable to parse the CSV file. Please check the format and try again.'))
+      }
+    }
+    reader.readAsText(file)
+  })
+}
+
+// Triggers a browser download of a CSV template containing just the header row,
+// so users know the exact column names/order expected for bulk upload.
+function downloadCsvTemplate(filename, headers) {
+  const csvContent = `${headers.join(',')}\n`
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.setAttribute('download', filename)
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  URL.revokeObjectURL(url)
+}
+
 function loadStoredMasters(key, fallback) {
   try {
     const raw = localStorage.getItem(key)
@@ -129,6 +213,80 @@ function saveStoredMasters(key, data) {
   } catch {
     // ignore storage errors in demo mode
   }
+}
+
+// Like loadStoredMasters, but for object-shaped data (e.g. permission maps) instead of arrays.
+function loadStoredObject(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key)
+    if (!raw) return fallback
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : fallback
+  } catch {
+    return fallback
+  }
+}
+
+// ---- Access Management: module-wise permission matrix ----
+const ACCESS_MODULES = [
+  { key: 'organisation', label: 'Organisation Management' },
+  { key: 'business', label: 'Business Unit' },
+  { key: 'branch', label: 'Branch Unit' },
+  { key: 'users', label: 'User Management' },
+  { key: 'patient-masters', label: 'Patient Master' },
+  { key: 'doctor-masters', label: 'Doctor Master' },
+  { key: 'supplier-masters', label: 'Supplier Master' },
+  { key: 'financial-year', label: 'Financial Year' },
+  { key: 'hospital-patient-fees', label: 'Patient Fees' },
+  { key: 'hospital-expenses', label: 'Expenses' },
+  { key: 'hospital-purchases', label: 'Purchases' },
+  { key: 'hospital-gst-report', label: 'GST Report' },
+  { key: 'hospital-alerts', label: 'Alerts' },
+  { key: 'role-assignment', label: 'Role Assignment' },
+]
+
+const ACCESS_ACTIONS = [
+  { key: 'view', label: 'View' },
+  { key: 'add', label: 'Add' },
+  { key: 'edit', label: 'Edit' },
+  { key: 'delete', label: 'Delete' },
+]
+
+// Platform Admin is intentionally excluded — it always has full access by design.
+const ACCESS_EDITABLE_ROLES = ['Admin', 'Accountant']
+
+const ACCOUNTANT_DEFAULT_MODULES = [
+  'patient-masters',
+  'doctor-masters',
+  'supplier-masters',
+  'financial-year',
+  'hospital-patient-fees',
+  'hospital-expenses',
+  'hospital-purchases',
+  'hospital-gst-report',
+  'hospital-alerts',
+]
+
+function buildDefaultAccessPermissions() {
+  const defaults = {}
+  ACCESS_EDITABLE_ROLES.forEach((role) => {
+    defaults[role] = {}
+    ACCESS_MODULES.forEach((module) => {
+      if (role === 'Admin') {
+        // Admin gets full access to every module except assigning other users' roles.
+        defaults[role][module.key] = {
+          view: true,
+          add: true,
+          edit: true,
+          delete: module.key !== 'role-assignment',
+        }
+      } else {
+        const allowed = ACCOUNTANT_DEFAULT_MODULES.includes(module.key)
+        defaults[role][module.key] = { view: allowed, add: allowed, edit: allowed, delete: false }
+      }
+    })
+  })
+  return defaults
 }
 
 function mapOrganisationRecord(record) {
@@ -200,6 +358,27 @@ function findMenuItem(items, key) {
     }
   }
   return null
+}
+
+// Removes menu items whose module the given role does not have "view" permission for
+// (per the Access Management matrix). Items not present in ACCESS_MODULES (dashboard,
+// group headers, etc.) are always kept. Group headers are dropped once all their
+// children are filtered out.
+function filterMenuByPermissions(items, rolePermissions) {
+  return items.reduce((acc, item) => {
+    if (item.children) {
+      const filteredChildren = filterMenuByPermissions(item.children, rolePermissions)
+      if (filteredChildren.length > 0) {
+        acc.push({ ...item, children: filteredChildren })
+      }
+      return acc
+    }
+    const isGatedModule = ACCESS_MODULES.some((module) => module.key === item.key)
+    if (!isGatedModule || rolePermissions[item.key]?.view) {
+      acc.push(item)
+    }
+    return acc
+  }, [])
 }
 
 function OrganisationManagementPanel({ organisations, setOrganisations }) {
@@ -1693,7 +1872,88 @@ function RoleAssignmentPanel() {
   )
 }
 
-function PatientMasterPanel({ patientMasters, doctorMasters = [], onAdd }) {
+function printPatientPrescription({ patient, doctor, organisation }) {
+  const today = new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'long', year: 'numeric' })
+  const rxLines = Array.from({ length: 10 })
+    .map(() => '<div class="rx-line"></div>')
+    .join('')
+
+  const html = `
+    <!DOCTYPE html>
+    <html>
+      <head>
+        <meta charset="utf-8" />
+        <title>Prescription - ${patient.name || ''}</title>
+        <style>
+          * { box-sizing: border-box; }
+          body { font-family: 'Segoe UI', Arial, sans-serif; color: #1e293b; padding: 32px; }
+          .header { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 3px solid #1d4ed8; padding-bottom: 16px; margin-bottom: 20px; }
+          .org-name { font-size: 22px; font-weight: 700; color: #1d4ed8; margin: 0; }
+          .org-meta { font-size: 12px; color: #475569; margin-top: 4px; }
+          .rx-title { font-size: 14px; font-weight: 700; letter-spacing: 1px; color: #1d4ed8; text-align: right; }
+          .doctor-block { text-align: right; font-size: 13px; color: #334155; margin-top: 6px; }
+          .patient-box { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 24px; background: #f1f5f9; border-radius: 8px; padding: 14px 18px; margin-bottom: 24px; font-size: 13px; }
+          .patient-box span.label { color: #64748b; margin-right: 4px; }
+          .rx-symbol { font-size: 26px; font-weight: 700; color: #1d4ed8; margin-bottom: 8px; }
+          .rx-line { border-bottom: 1px dashed #cbd5e1; height: 34px; }
+          .footer { display: flex; justify-content: space-between; align-items: flex-end; margin-top: 60px; }
+          .signature { text-align: center; font-size: 12px; color: #475569; }
+          .signature .line { width: 180px; border-top: 1px solid #334155; margin-bottom: 6px; }
+          @media print { body { padding: 12mm; } }
+        </style>
+      </head>
+      <body>
+        <div class="header">
+          <div>
+            <p class="org-name">${organisation?.name || 'Hospital / Clinic'}</p>
+            <p class="org-meta">${organisation?.location || organisation?.email || ''}</p>
+          </div>
+          <div>
+            <p class="rx-title">MEDICAL PRESCRIPTION</p>
+            <p class="doctor-block">
+              Dr. ${doctor?.name?.replace(/^Dr\.?\s*/i, '') || 'N/A'}${doctor?.speciality ? ` — ${doctor.speciality}` : ''}<br />
+              ${organisation?.name ? `${organisation.name}` : ''}
+            </p>
+          </div>
+        </div>
+
+        <div class="patient-box">
+          <div><span class="label">Patient Name:</span>${patient.name || '-'}</div>
+          <div><span class="label">Patient Code:</span>${patient.code || '-'}</div>
+          <div><span class="label">Age / Gender:</span>${patient.age || '-'} / ${patient.gender || '-'}</div>
+          <div><span class="label">Contact:</span>${patient.contact || '-'}</div>
+          <div><span class="label">Date:</span>${today}</div>
+          <div><span class="label">Consultation Fee:</span>₹${patient.patient_fee ?? '-'}</div>
+        </div>
+
+        <p class="rx-symbol">℞</p>
+        ${rxLines}
+
+        <div class="footer">
+          <div class="signature">
+            <p style="margin:0; font-size: 11px; color:#94a3b8;">Generated on ${today}</p>
+          </div>
+          <div class="signature">
+            <div class="line"></div>
+            Doctor's Signature
+          </div>
+        </div>
+      </body>
+    </html>
+  `
+
+  const printWindow = window.open('', '_blank', 'width=800,height=1000')
+  if (!printWindow) return
+  printWindow.document.open()
+  printWindow.document.write(html)
+  printWindow.document.close()
+  printWindow.focus()
+  setTimeout(() => {
+    printWindow.print()
+  }, 300)
+}
+
+function PatientMasterPanel({ patientMasters, doctorMasters = [], organisations = [], onAdd }) {
   const [form, setForm] = useState({
     name: '',
     code: '',
@@ -1708,19 +1968,49 @@ function PatientMasterPanel({ patientMasters, doctorMasters = [], onAdd }) {
   const [message, setMessage] = useState('')
   const [uploadMessage, setUploadMessage] = useState('')
   const [editingPatient, setEditingPatient] = useState(null)
+  const [isExistingPatient, setIsExistingPatient] = useState(false)
+
+  const getDoctorForPatient = (patient) => doctorMasters.find((d) => String(d.id) === String(patient.doctorId)) || null
+
+  const getOrganisationForDoctor = (doctor) =>
+    organisations.find((org) => String(org.id) === String(doctor?.organisationId ?? doctor?.organisation_id)) || null
+
+  const handlePrintPrescription = (patient) => {
+    const doctor = getDoctorForPatient(patient)
+    const organisation = getOrganisationForDoctor(doctor)
+    printPatientPrescription({ patient, doctor, organisation })
+  }
 
   const headers = ['name', 'code', 'contact', 'age', 'gender', 'status', 'doctorId', 'patient_fee']
+
+  // Generates the next sequential Patient Code, e.g. last code PT-010 -> PT-011
+  const generateNextPatientCode = () => {
+    const numbers = patientMasters
+      .map((p) => {
+        const match = String(p.code || '').match(/(\d+)\s*$/)
+        return match ? parseInt(match[1], 10) : 0
+      })
+      .filter((n) => !Number.isNaN(n))
+    const nextNum = (numbers.length ? Math.max(...numbers) : 0) + 1
+    return `PT-${String(nextNum).padStart(3, '0')}`
+  }
 
   const resetForm = () => {
     setForm({ name: '', code: '', contact: '', age: '', gender: 'Male', status: 'Active', doctorId: doctorMasters[0]?.id ?? '', doctorName: doctorMasters[0]?.name ?? '', patient_fee: doctorMasters[0]?.fee ?? doctorMasters[0]?.doctor_fee ?? '' })
     setEditingPatient(null)
+    setIsExistingPatient(false)
   }
 
   const handleCreate = async (event) => {
     event.preventDefault()
+
+    // For a genuinely new patient (not editing, not matched to an existing contact),
+    // auto-generate the next Patient Code instead of relying on manual entry.
+    const finalCode = !editingPatient && !isExistingPatient ? generateNextPatientCode() : form.code.trim()
+
     const payload = {
       name: form.name.trim(),
-      code: form.code.trim(),
+      code: finalCode,
       contact: form.contact.trim(),
       age: Number(form.age) || null,
       gender: form.gender,
@@ -1745,6 +2035,9 @@ function PatientMasterPanel({ patientMasters, doctorMasters = [], onAdd }) {
     const success = await onAdd(payload)
     if (success) {
       setMessage('Patient added successfully.')
+      const doctor = doctorMasters.find((d) => String(d.id) === String(payload.doctorId))
+      const organisation = getOrganisationForDoctor(doctor)
+      printPatientPrescription({ patient: payload, doctor, organisation })
       resetForm()
       setTimeout(() => setMessage(''), 2500)
     } else {
@@ -1846,11 +2139,11 @@ function PatientMasterPanel({ patientMasters, doctorMasters = [], onAdd }) {
         <div className="space-y-1">
           <label className="text-sm text-slate-300">Patient Code</label>
           <input
-            required
+            readOnly
+            disabled={!editingPatient}
             value={form.code}
-            onChange={(e) => setForm((prev) => ({ ...prev, code: e.target.value }))}
-            className="w-full rounded-lg border border-slate-600 bg-slate-900 px-3 py-2 text-white outline-none focus:border-blue-500"
-            placeholder="PT-001"
+            className="w-full rounded-lg border border-slate-600 bg-slate-800 px-3 py-2 text-slate-300 outline-none cursor-not-allowed"
+            placeholder={isExistingPatient ? '' : 'Auto-generated on save'}
           />
         </div>
         <div className="space-y-1">
@@ -1859,6 +2152,39 @@ function PatientMasterPanel({ patientMasters, doctorMasters = [], onAdd }) {
             required
             value={form.contact}
             onChange={(e) => setForm((prev) => ({ ...prev, contact: e.target.value }))}
+            onBlur={(e) => {
+              const contactValue = e.target.value.trim()
+              if (!contactValue || editingPatient) return
+              const existing = patientMasters.find(
+                (p) => String(p.contact || '').trim().toLowerCase() === contactValue.toLowerCase(),
+              )
+              if (existing) {
+                // Existing patient: auto-fill Name, Age, Gender, Code. Do NOT generate a new code.
+                setForm((prev) => ({
+                  ...prev,
+                  name: existing.name || '',
+                  age: existing.age?.toString() ?? '',
+                  gender: existing.gender || 'Male',
+                  code: existing.code || '',
+                  // doctorId, doctorName and patient_fee are intentionally left untouched
+                }))
+                setIsExistingPatient(true)
+                setMessage('Existing Patient — Name, Age, Gender and Code auto-filled. Doctor and consultation fee left unchanged.')
+                setTimeout(() => setMessage(''), 3000)
+              } else {
+                // New patient: keep the detail fields empty; code will be generated on save.
+                setForm((prev) => ({
+                  ...prev,
+                  name: '',
+                  age: '',
+                  gender: 'Male',
+                  code: '',
+                }))
+                setIsExistingPatient(false)
+                setMessage('New Patient — a Patient Code will be generated automatically on save.')
+                setTimeout(() => setMessage(''), 3000)
+              }
+            }}
             className="w-full rounded-lg border border-slate-600 bg-slate-900 px-3 py-2 text-white outline-none focus:border-blue-500"
             placeholder="+91 98765 43220"
           />
@@ -1946,6 +2272,7 @@ function PatientMasterPanel({ patientMasters, doctorMasters = [], onAdd }) {
               <th className="px-4 py-3 font-semibold">Contact</th>
               <th className="px-4 py-3 font-semibold">Age</th>
               <th className="px-4 py-3 font-semibold">Gender</th>
+              <th className="px-4 py-3 font-semibold">Doctor</th>
               <th className="px-4 py-3 font-semibold">Status</th>
               <th className="px-4 py-3 font-semibold">Action</th>
             </tr>
@@ -1958,11 +2285,23 @@ function PatientMasterPanel({ patientMasters, doctorMasters = [], onAdd }) {
                 <td className="px-4 py-3 text-slate-300">{patient.contact}</td>
                 <td className="px-4 py-3 text-slate-300">{patient.age || '-'}</td>
                 <td className="px-4 py-3 text-slate-300">{patient.gender}</td>
-                <td className="px-4 py-3 text-slate-300">{patient.doctorName || (doctorMasters.find((d) => String(d.id) === String(patient.doctorId)) || {}).name || '-'}</td>
+                <td className="px-4 py-3 text-slate-300">
+                  {patient.doctorName
+                    || patient.doctor_name
+                    || (doctorMasters.find((d) => String(d.id) === String(patient.doctorId ?? patient.doctor_id)) || {}).name
+                    || '-'}
+                </td>
                 <td className="px-4 py-3">
                   <span className="rounded-full bg-emerald-500/20 px-2.5 py-1 text-xs text-emerald-300">{patient.status}</span>
                 </td>
-                <td className="px-4 py-3 flex gap-2">
+                <td className="px-4 py-3 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handlePrintPrescription(patient)}
+                    className="rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
+                  >
+                    Print Prescription
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -2006,7 +2345,7 @@ function PatientMasterPanel({ patientMasters, doctorMasters = [], onAdd }) {
   )
 }
 
-function DoctorMasterPanel({ doctorMasters, onAdd }) {
+function DoctorMasterPanel({ doctorMasters, organisations = [], onAdd }) {
   const [form, setForm] = useState({
     name: '',
     code: '',
@@ -2014,6 +2353,7 @@ function DoctorMasterPanel({ doctorMasters, onAdd }) {
     contact: '',
     fee: '',
     status: 'Active',
+    organisationId: organisations[0]?.id ?? '',
   })
   const [message, setMessage] = useState('')
   const [uploadMessage, setUploadMessage] = useState('')
@@ -2022,7 +2362,7 @@ function DoctorMasterPanel({ doctorMasters, onAdd }) {
   const headers = ['name', 'code', 'speciality', 'contact', 'fee', 'status']
 
   const resetForm = () => {
-    setForm({ name: '', code: '', speciality: '', contact: '', fee: '', status: 'Active' })
+    setForm({ name: '', code: '', speciality: '', contact: '', fee: '', status: 'Active', organisationId: organisations[0]?.id ?? '' })
     setEditingDoctor(null)
   }
 
@@ -2035,6 +2375,7 @@ function DoctorMasterPanel({ doctorMasters, onAdd }) {
       contact: form.contact.trim(),
       fee: form.fee !== '' ? Number(form.fee) : null,
       status: form.status,
+      organisationId: form.organisationId || null,
     }
 
     if (editingDoctor) {
@@ -2199,6 +2540,19 @@ function DoctorMasterPanel({ doctorMasters, onAdd }) {
             <option value="Inactive">Inactive</option>
           </select>
         </div>
+        <div className="space-y-1">
+          <label className="text-sm text-slate-300">Organisation</label>
+          <select
+            value={form.organisationId}
+            onChange={(e) => setForm((prev) => ({ ...prev, organisationId: e.target.value }))}
+            className="w-full rounded-lg border border-slate-600 bg-slate-900 px-3 py-2 text-white outline-none focus:border-blue-500"
+          >
+            <option value="">-- Select Organisation --</option>
+            {organisations.map((org) => (
+              <option key={org.id} value={org.id}>{org.name}</option>
+            ))}
+          </select>
+        </div>
         <div className="flex gap-2 sm:col-span-2">
           <button type="submit" className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700">
             {editingDoctor ? 'Update Doctor' : 'Save Doctor'}
@@ -2214,6 +2568,8 @@ function DoctorMasterPanel({ doctorMasters, onAdd }) {
               <th className="px-4 py-3 font-semibold">Code</th>
               <th className="px-4 py-3 font-semibold">Speciality</th>
               <th className="px-4 py-3 font-semibold">Contact</th>
+              <th className="px-4 py-3 font-semibold">Organisation</th>
+              <th className="px-4 py-3 font-semibold">Fee</th>
               <th className="px-4 py-3 font-semibold">Status</th>
               <th className="px-4 py-3 font-semibold">Action</th>
             </tr>
@@ -2225,6 +2581,9 @@ function DoctorMasterPanel({ doctorMasters, onAdd }) {
                 <td className="px-4 py-3 text-slate-300">{doctor.code}</td>
                 <td className="px-4 py-3 text-slate-300">{doctor.speciality}</td>
                 <td className="px-4 py-3 text-slate-300">{doctor.contact}</td>
+                <td className="px-4 py-3 text-slate-300">
+                  {organisations.find((org) => String(org.id) === String(doctor.organisationId ?? doctor.organisation_id))?.name || '-'}
+                </td>
                 <td className="px-4 py-3 text-slate-300">{doctor.fee ?? doctor.doctor_fee ?? '-'}</td>
                 <td className="px-4 py-3">
                   <span className="rounded-full bg-emerald-500/20 px-2.5 py-1 text-xs text-emerald-300">{doctor.status}</span>
@@ -2241,6 +2600,7 @@ function DoctorMasterPanel({ doctorMasters, onAdd }) {
                         contact: doctor.contact,
                         fee: doctor.fee ?? doctor.doctor_fee ?? '',
                         status: doctor.status,
+                        organisationId: doctor.organisationId ?? doctor.organisation_id ?? '',
                       })
                     }}
                     className="rounded-lg bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-700"
@@ -2727,13 +3087,144 @@ function OpticalCategoryModeConfigPanel() {
 }
 
 function AccessManagementPanel() {
+  const [permissions, setPermissions] = useState(
+    () => loadStoredObject(STORAGE_KEYS.accessPermissions, null) || buildDefaultAccessPermissions(),
+  )
+  const [activeRole, setActiveRole] = useState('Admin')
+  const [message, setMessage] = useState('')
+
+  const rolePermissions = permissions[activeRole] || {}
+
+  const togglePermission = (moduleKey, actionKey) => {
+    setPermissions((prev) => {
+      const current = prev[activeRole]?.[moduleKey]?.[actionKey] ?? false
+      const nextModulePerms = { ...prev[activeRole]?.[moduleKey], [actionKey]: !current }
+      // Turning View off also turns off Add/Edit/Delete, since those need View access first.
+      if (actionKey === 'view' && current) {
+        nextModulePerms.add = false
+        nextModulePerms.edit = false
+        nextModulePerms.delete = false
+      }
+      return { ...prev, [activeRole]: { ...prev[activeRole], [moduleKey]: nextModulePerms } }
+    })
+  }
+
+  const toggleAllForModule = (moduleKey, checked) => {
+    setPermissions((prev) => ({
+      ...prev,
+      [activeRole]: {
+        ...prev[activeRole],
+        [moduleKey]: { view: checked, add: checked, edit: checked, delete: checked },
+      },
+    }))
+  }
+
+  const handleSave = () => {
+    saveStoredMasters(STORAGE_KEYS.accessPermissions, permissions)
+    setMessage(`Permissions saved for ${activeRole}.`)
+    setTimeout(() => setMessage(''), 2500)
+  }
+
+  const handleResetRole = () => {
+    const defaults = buildDefaultAccessPermissions()
+    setPermissions((prev) => ({ ...prev, [activeRole]: defaults[activeRole] }))
+    setMessage(`${activeRole} permissions reset to default.`)
+    setTimeout(() => setMessage(''), 2500)
+  }
+
   return (
     <section className="rounded-2xl border border-slate-700/80 bg-slate-800/80 p-6 shadow-xl">
-      <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-1">
         <h3 className="text-xl font-semibold text-white">Access Management</h3>
         <p className="text-sm text-slate-300">
-          Manage access controls and permissions here. This section is currently a placeholder for future access management capabilities.
+          Control which modules each role can View, Add, Edit or Delete. Platform Admin always has full access to every module by design.
         </p>
+      </div>
+
+      <div className="mt-5 flex flex-wrap gap-2">
+        {ACCESS_EDITABLE_ROLES.map((role) => (
+          <button
+            key={role}
+            type="button"
+            onClick={() => setActiveRole(role)}
+            className={`rounded-lg px-4 py-2 text-sm font-semibold transition ${
+              activeRole === role
+                ? 'bg-blue-600 text-white'
+                : 'border border-slate-600 bg-slate-900 text-slate-300 hover:border-blue-500'
+            }`}
+          >
+            {role}
+          </button>
+        ))}
+      </div>
+
+      {message && (
+        <p className="mt-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-300">
+          {message}
+        </p>
+      )}
+
+      <div className="mt-5 overflow-x-auto">
+        <table className="min-w-full text-left text-sm">
+          <thead>
+            <tr className="border-b border-slate-700 text-slate-400">
+              <th className="px-4 py-3 font-semibold">Module</th>
+              {ACCESS_ACTIONS.map((action) => (
+                <th key={action.key} className="px-4 py-3 text-center font-semibold">
+                  {action.label}
+                </th>
+              ))}
+              <th className="px-4 py-3 text-center font-semibold">All</th>
+            </tr>
+          </thead>
+          <tbody>
+            {ACCESS_MODULES.map((module) => {
+              const modulePerms = rolePermissions[module.key] || { view: false, add: false, edit: false, delete: false }
+              const allChecked = ACCESS_ACTIONS.every((action) => modulePerms[action.key])
+              return (
+                <tr key={module.key} className="border-b border-slate-800">
+                  <td className="px-4 py-3 text-slate-200">{module.label}</td>
+                  {ACCESS_ACTIONS.map((action) => (
+                    <td key={action.key} className="px-4 py-3 text-center">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(modulePerms[action.key])}
+                        disabled={action.key !== 'view' && !modulePerms.view}
+                        onChange={() => togglePermission(module.key, action.key)}
+                        className="h-4 w-4 cursor-pointer accent-blue-600 disabled:cursor-not-allowed disabled:opacity-40"
+                      />
+                    </td>
+                  ))}
+                  <td className="px-4 py-3 text-center">
+                    <input
+                      type="checkbox"
+                      checked={allChecked}
+                      onChange={(e) => toggleAllForModule(module.key, e.target.checked)}
+                      className="h-4 w-4 cursor-pointer accent-emerald-600"
+                    />
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      <div className="mt-5 flex flex-wrap gap-3">
+        <button
+          type="button"
+          onClick={handleSave}
+          className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700"
+        >
+          Save Permissions
+        </button>
+        <button
+          type="button"
+          onClick={handleResetRole}
+          className="rounded-lg border border-slate-600 px-4 py-2 text-sm font-semibold text-slate-300 hover:border-slate-400"
+        >
+          Reset {activeRole} to Default
+        </button>
       </div>
     </section>
   )
@@ -2741,7 +3232,7 @@ function AccessManagementPanel() {
 
 function Dashboard() {
   const navigate = useNavigate()
-  const { currentUser, logout, isPlatformAdmin } = useAuth()
+  const { currentUser, logout, isPlatformAdmin, users } = useAuth()
   const [activeItem, setActiveItem] = useState('dashboard')
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false)
   const [organisations, setOrganisations] = useState(INITIAL_ORGANISATIONS)
@@ -2782,6 +3273,15 @@ function Dashboard() {
     // Organisation management is restricted to Platform Admin only
     if (!isPlatformAdmin) {
       items = items.filter((it) => it.key !== 'organisation')
+    }
+
+    // Enforce the Access Management permission matrix for real Admin/Accountant logins.
+    // Platform Admin always keeps full menu access by design, even while previewing
+    // another role via "View As", so its own access can never be locked out.
+    if (role !== 'Platform Admin') {
+      const accessPermissions = loadStoredObject(STORAGE_KEYS.accessPermissions, null) || buildDefaultAccessPermissions()
+      const rolePermissions = accessPermissions[role] || {}
+      items = filterMenuByPermissions(items, rolePermissions)
     }
 
     return items
@@ -2885,10 +3385,22 @@ function Dashboard() {
       ])
 
       if (!patientsResult.error && patientsResult.data) {
-        setPatientMasters(patientsResult.data)
+        setPatientMasters(
+          patientsResult.data.map((row) => ({
+            ...row,
+            doctorId: row.doctor_id ?? row.doctorId ?? null,
+            doctorName: row.doctor_name ?? row.doctorName ?? null,
+          })),
+        )
       }
       if (!doctorsResult.error && doctorsResult.data) {
-        setDoctorMasters(doctorsResult.data.map((d) => ({ ...d, fee: d.doctor_fee ?? d.fee ?? null })))
+        setDoctorMasters(
+          doctorsResult.data.map((d) => ({
+            ...d,
+            fee: d.doctor_fee ?? d.fee ?? null,
+            organisationId: d.organisation_id ?? d.organisationId ?? null,
+          })),
+        )
       }
       if (!suppliersResult.error && suppliersResult.data) {
         setSupplierMasters(suppliersResult.data)
@@ -3056,6 +3568,10 @@ function Dashboard() {
         dbPayload.doctor_fee = dbPayload.fee !== null ? Number(dbPayload.fee) : null
         delete dbPayload.fee
       }
+      if (dbPayload.organisationId !== undefined) {
+        dbPayload.organisation_id = dbPayload.organisationId ? Number(dbPayload.organisationId) : null
+        delete dbPayload.organisationId
+      }
 
       if (isSupabaseEnabled && supabase) {
         const { data, error } = await supabase
@@ -3065,7 +3581,7 @@ function Dashboard() {
           .select()
         if (!error && data?.[0]) {
           const row = data[0]
-          const normalized = { ...row, fee: row.doctor_fee ?? null }
+          const normalized = { ...row, fee: row.doctor_fee ?? null, organisationId: row.organisation_id ?? null }
           setDoctorMasters((prev) => prev.map((item) => (item.id === payload.id ? normalized : item)))
           return true
         }
@@ -3080,12 +3596,16 @@ function Dashboard() {
       dbPayload.doctor_fee = dbPayload.fee !== null ? Number(dbPayload.fee) : null
       delete dbPayload.fee
     }
+    if (dbPayload.organisationId !== undefined) {
+      dbPayload.organisation_id = dbPayload.organisationId ? Number(dbPayload.organisationId) : null
+      delete dbPayload.organisationId
+    }
 
     if (isSupabaseEnabled && supabase) {
       const { data, error } = await supabase.from('doctor_masters').insert([dbPayload]).select()
       if (!error && data?.[0]) {
         const row = data[0]
-        const normalized = { ...row, fee: row.doctor_fee ?? null }
+        const normalized = { ...row, fee: row.doctor_fee ?? null, organisationId: row.organisation_id ?? null }
         setDoctorMasters((prev) => [...prev, normalized])
         return true
       }
@@ -3447,22 +3967,52 @@ function Dashboard() {
               />
             ) : isDashboardView ? (
               <>
-                <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                  <div className="rounded-2xl border border-blue-400/25 bg-slate-800/80 p-5 shadow-xl">
-                    <p className="text-sm text-blue-300">Total Patients</p>
-                    <p className="mt-1 text-3xl font-bold text-white">{patientMasters?.length ?? 0}</p>
+                <section className={`grid gap-4 sm:grid-cols-2 ${isPlatformAdmin ? 'xl:grid-cols-4' : 'xl:grid-cols-3'}`}>
+                  {isPlatformAdmin && (
+                    <div className="rounded-2xl border border-violet-400/25 bg-slate-800/80 p-5 shadow-xl transition-all hover:scale-[1.02] hover:border-violet-400/40">
+                      <div className="flex justify-between items-start">
+                        <div>
+                          <p className="text-sm font-semibold text-violet-300">Total Organisations</p>
+                          <p className="mt-2 text-3xl font-bold text-white">{organisations?.length ?? 0}</p>
+                        </div>
+                        <div className="rounded-lg bg-violet-500/10 p-2 text-violet-400">
+                          <FiBriefcase size={20} />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                  <div className="rounded-2xl border border-blue-400/25 bg-slate-800/80 p-5 shadow-xl transition-all hover:scale-[1.02] hover:border-blue-400/40">
+                    <div className="flex justify-between items-start">
+                      <div>
+                        <p className="text-sm font-semibold text-blue-300">Total Business Units</p>
+                        <p className="mt-2 text-3xl font-bold text-white">{businessUnits?.length ?? 0}</p>
+                      </div>
+                      <div className="rounded-lg bg-blue-500/10 p-2 text-blue-400">
+                        <FiLayers size={20} />
+                      </div>
+                    </div>
                   </div>
-                  <div className="rounded-2xl border border-emerald-400/25 bg-slate-800/80 p-5 shadow-xl">
-                    <p className="text-sm text-emerald-300">Today Appointments</p>
-                    <p className="mt-1 text-3xl font-bold text-white">0</p>
+                  <div className="rounded-2xl border border-emerald-400/25 bg-slate-800/80 p-5 shadow-xl transition-all hover:scale-[1.02] hover:border-emerald-400/40">
+                    <div className="flex justify-between items-start">
+                      <div>
+                        <p className="text-sm font-semibold text-emerald-300">Total Branch Units</p>
+                        <p className="mt-2 text-3xl font-bold text-white">{branchUnits?.length ?? 0}</p>
+                      </div>
+                      <div className="rounded-lg bg-emerald-500/10 p-2 text-emerald-400">
+                        <FiPlusSquare size={20} />
+                      </div>
+                    </div>
                   </div>
-                  <div className="rounded-2xl border border-purple-400/25 bg-slate-800/80 p-5 shadow-xl">
-                    <p className="text-sm text-purple-300">Total Revenue</p>
-                    <p className="mt-1 text-3xl font-bold text-white">—</p>
-                  </div>
-                  <div className="rounded-2xl border border-orange-400/25 bg-slate-800/80 p-5 shadow-xl">
-                    <p className="text-sm text-orange-300">Active Staff</p>
-                    <p className="mt-1 text-3xl font-bold text-white">—</p>
+                  <div className="rounded-2xl border border-orange-400/25 bg-slate-800/80 p-5 shadow-xl transition-all hover:scale-[1.02] hover:border-orange-400/40">
+                    <div className="flex justify-between items-start">
+                      <div>
+                        <p className="text-sm font-semibold text-orange-300">Total Users</p>
+                        <p className="mt-2 text-3xl font-bold text-white">{users?.length ?? 0}</p>
+                      </div>
+                      <div className="rounded-lg bg-orange-500/10 p-2 text-orange-400">
+                        <FiUsers size={20} />
+                      </div>
+                    </div>
                   </div>
                 </section>
 
@@ -3501,9 +4051,14 @@ function Dashboard() {
                 </section>
               </>
             ) : isPatientMastersView ? (
-              <PatientMasterPanel patientMasters={patientMasters} doctorMasters={doctorMasters} onAdd={addPatientMaster} />
+              <PatientMasterPanel
+                patientMasters={patientMasters}
+                doctorMasters={doctorMasters}
+                organisations={organisations}
+                onAdd={addPatientMaster}
+              />
             ) : isDoctorMastersView ? (
-              <DoctorMasterPanel doctorMasters={doctorMasters} onAdd={addDoctorMaster} />
+              <DoctorMasterPanel doctorMasters={doctorMasters} organisations={organisations} onAdd={addDoctorMaster} />
             ) : isSupplierMastersView ? (
               <SupplierMasterPanel supplierMasters={supplierMasters} onAdd={addSupplierMaster} />
             ) : isFinancialYearView ? (
